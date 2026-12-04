@@ -106,7 +106,7 @@ const SPECIES = {
 };
 const SCORED = ['kuro', 'chinu', 'madai'];
 const MAX_COUNTED = 4; // 1人あたり月に4匹までポイント対象
-const DEFAULT_RANK_POINTS = [40, 30, 20, 15, 10, 5, 0, 0]; // 1位〜8位（9位以下は0）
+const DEFAULT_RANK_POINTS = [40, 30, 20, 15, 10, 0, 0, 0]; // 1位〜8位（6位以下は0）
 
 function floor1(x) { return Math.floor(Number(x) * 10 + 1e-6) / 10; }
 
@@ -432,7 +432,7 @@ function viewSettings() {
   <div class="card">
     <h2>入賞ポイント（順位ポイント）</h2>
     <div class="rp">${state.rankPoints.map((p, i) => `<div><label>${i + 1}位</label><input type="number" inputmode="numeric" data-rp="${i}" value="${p}"></div>`).join('')}</div>
-    <div class="note">${state.rankPoints.length + 1}位以下は0ポイント。変更すると全ての月の集計に反映されます。※6位以下は昨年の表から5/0としています。ルールに合わせて変更してください。</div>
+    <div class="note">${state.rankPoints.length + 1}位以下は0ポイント。変更すると全ての月の集計に反映されます。※2027年度から6位以下は0ポイントです。</div>
   </div>
 
   <div class="card">
