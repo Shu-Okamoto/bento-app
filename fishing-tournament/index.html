@@ -89,6 +89,15 @@ td.z{color:#bbb}
 .rp input{font-size:16px;padding:8px}
 .toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--navy);color:#fff;padding:10px 16px;border-radius:999px;font-size:14px;opacity:0;pointer-events:none;transition:opacity .2s;z-index:20}
 .toast.show{opacity:.95}
+body.viewer .edit-only{display:none}
+body:not(.viewer) .view-only-rp{display:none}
+body.viewer .chips .chip[data-part]{pointer-events:none}
+body.viewer .f button{display:none}
+.mode{font-size:12px;padding:3px 9px;border-radius:999px;background:rgba(255,255,255,.18)}
+.mode.admin{background:var(--gold)}
+.status{font-size:12px;opacity:.85;width:100%}
+.status.err{color:#ffb4a8;font-weight:700}
+.banner{background:#fff4e5;color:#a35a00;border-radius:10px;padding:10px 12px;margin-bottom:12px;font-size:14px}
 </style>
 </head>
 <body>
@@ -233,10 +242,105 @@ function loadState() {
   if (raw) { try { const s = JSON.parse(raw); if (s && s.members && s.seasons) return s; } catch (e) {} }
   return { version: 1, members: [...DEFAULT_MEMBERS], rankPoints: [...DEFAULT_RANK_POINTS], seasons: {} };
 }
-function saveState() {
+function saveLocal() {
   const raw = JSON.stringify(state);
   try { localStorage.setItem(STORE_KEY, raw); } catch (e) { memoryStore = raw; }
 }
+
+// ===== 共有（サーバー）連携 =====
+// mode: 'local' = この端末のみ（APIなし）/ 'viewer' = 閲覧のみ / 'admin' = 管理者（編集内容をサーバーへ保存）
+const net = { mode: 'local', version: 0, pw: '', saving: false, dirty: false, status: '', err: false, error: '' };
+const PW_KEY = 'fishing-tournament-admin-pw';
+function canEdit() { return net.mode !== 'viewer'; }
+function setStatus(msg, err) {
+  net.status = msg; net.err = !!err;
+  const el = document.getElementById('status');
+  if (el) { el.textContent = msg; el.classList.toggle('err', !!err); }
+}
+function freshState() { return { version: 1, members: [...DEFAULT_MEMBERS], rankPoints: [...DEFAULT_RANK_POINTS], seasons: {} }; }
+function applyRemote(j) {
+  net.version = j.version || 0;
+  const d = j.data;
+  state = d && Array.isArray(d.members) && d.seasons ? d : freshState();
+  if (!Array.isArray(state.rankPoints)) state.rankPoints = [...DEFAULT_RANK_POINTS];
+  ensureSeason(ui.season);
+  if (!state.members.includes(ui.member)) ui.member = state.members[0] || '';
+}
+async function fetchRemote() {
+  const r = await fetch('/api/state', { cache: 'no-store' });
+  if (!r.ok) throw new Error('http ' + r.status);
+  return r.json();
+}
+async function pushRemote() {
+  if (net.saving) { net.dirty = true; return; }
+  net.saving = true;
+  setStatus('保存中…');
+  try {
+    do {
+      net.dirty = false;
+      const r = await fetch('/api/state', { method: 'PUT', headers: { 'Content-Type': 'application/json', 'x-admin-password': net.pw }, body: JSON.stringify({ data: state, base: net.version }) });
+      if (r.status === 409) {
+        applyRemote(await fetchRemote()); render();
+        setStatus('他の端末で先に更新されていたため、最新データを読み込み直しました。もう一度入力してください', true);
+        return;
+      }
+      if (r.status === 401) { net.mode = 'viewer'; localStorage.removeItem(PW_KEY); render(); setStatus('管理者パスワードが違います', true); return; }
+      if (!r.ok) throw new Error('http ' + r.status);
+      net.version = (await r.json()).version;
+    } while (net.dirty);
+    setStatus('共有データに保存しました');
+  } catch (e) {
+    setStatus('保存に失敗しました。通信を確認して、もう一度操作してください', true);
+  } finally { net.saving = false; }
+}
+function saveState() {
+  if (net.mode === 'admin') pushRemote();
+  else if (net.mode === 'local') saveLocal();
+}
+async function checkAdmin(pw) {
+  try {
+    const r = await fetch('/api/state?check=admin', { headers: { 'x-admin-password': pw }, cache: 'no-store' });
+    return r.ok && (await r.json()).admin === true;
+  } catch (e) { return false; }
+}
+async function login() {
+  const pw = prompt('管理者パスワードを入力してください');
+  if (!pw) return;
+  if (!(await checkAdmin(pw))) return toast('パスワードが違います');
+  net.pw = pw; net.mode = 'admin';
+  try { localStorage.setItem(PW_KEY, pw); } catch (e) {}
+  try { applyRemote(await fetchRemote()); } catch (e) {}
+  render(); setStatus('管理者としてログイン中'); toast('管理者モードになりました');
+}
+function logout() {
+  net.pw = ''; net.mode = 'viewer';
+  try { localStorage.removeItem(PW_KEY); } catch (e) {}
+  render(); toast('ログアウトしました');
+}
+async function init() {
+  $('#app').innerHTML = '<main><div class="card">読み込み中…</div></main>';
+  try {
+    const r = await fetch('/api/state', { cache: 'no-store' });
+    const isJson = (r.headers.get('content-type') || '').includes('json');
+    if (r.status === 404 || (r.ok && !isJson)) net.mode = 'local';   // APIなし（ファイルを直接開いた等）
+    else if (!r.ok) { net.mode = 'viewer'; net.error = 'サーバーに接続できません（設定を確認してください）'; }
+    else {
+      net.mode = 'viewer';
+      applyRemote(await r.json());
+      let pw = ''; try { pw = localStorage.getItem(PW_KEY) || ''; } catch (e) {}
+      if (pw && await checkAdmin(pw)) { net.pw = pw; net.mode = 'admin'; }
+    }
+  } catch (e) { net.mode = 'local'; }
+  render();
+  if (net.mode === 'admin') setStatus('管理者としてログイン中');
+}
+// 閲覧モードは1分ごと・画面に戻ったときに最新データへ更新
+async function refreshViewer() {
+  if (net.mode !== 'viewer' || document.hidden) return;
+  try { const j = await fetchRemote(); if (j.version !== net.version) { applyRemote(j); render(); } } catch (e) {}
+}
+setInterval(refreshViewer, 60000);
+document.addEventListener('visibilitychange', refreshViewer);
 
 let state = loadState();
 const now = new Date();
@@ -283,14 +387,17 @@ function previewText() {
 // ===== 画面 =====
 function render() {
   const seasons = Object.keys(state.seasons).map(Number).sort((a, b) => b - a);
-  const tabs = [['month', '月別入力'], ['year', '年間順位'], ['big', '大物賞'], ['settings', '設定']];
+  const tabs = [['month', '月別入力'], ['year', '年間順位'], ['big', '大物賞'], ['settings', canEdit() ? '設定' : '管理']];
+  document.body.classList.toggle('viewer', !canEdit());
   $('#app').innerHTML = `
     <header>
       <h1>🎣 釣り大会 ポイント集計</h1>
+      <span class="mode ${net.mode === 'admin' ? 'admin' : ''}">${net.mode === 'admin' ? '管理者' : net.mode === 'viewer' ? '閲覧のみ' : 'この端末のみ'}</span>
       <select data-change="season">${seasons.map(s => `<option value="${s}" ${s === ui.season ? 'selected' : ''}>${s}年度</option>`).join('')}</select>
     </header>
+    ${net.mode === 'admin' ? `<div class="status ${net.err ? 'err' : ''}" id="status" style="background:var(--navy);color:#fff;padding:0 14px 8px">${esc(net.status)}</div>` : ''}
     <nav>${tabs.map(([k, l]) => `<button class="${ui.tab === k ? 'on' : ''}" data-tab="${k}">${l}</button>`).join('')}</nav>
-    <main>${ui.tab === 'month' ? viewMonth() : ui.tab === 'year' ? viewYear() : ui.tab === 'big' ? viewBig() : viewSettings()}</main>`;
+    <main>${net.error ? `<div class="banner">${esc(net.error)}</div>` : ''}${ui.tab === 'month' ? viewMonth() : ui.tab === 'year' ? viewYear() : ui.tab === 'big' ? viewBig() : viewSettings()}</main>`;
 }
 
 function viewMonth() {
@@ -313,7 +420,7 @@ function viewMonth() {
     <div class="chips">${state.members.map(m => `<button class="chip ${partSet.has(m) ? 'on' : ''}" data-part="${esc(m)}">${esc(m)}</button>`).join('')}</div>
   </div>
 
-  <div class="card">
+  <div class="card edit-only">
     <h2>釣果を入力 <small>${monthLabel(ui.month)}</small></h2>
     <label>名前</label>
     <select data-change="member">${state.members.map(m => `<option ${m === ui.member ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select>
@@ -424,15 +531,27 @@ function rangeLabel(steps, i) {
 function viewSettings() {
   return `
   <div class="card">
+    <h2>管理者ログイン</h2>
+    ${net.mode === 'admin' ? '<div class="actions"><span style="align-self:center">管理者としてログイン中です</span><button class="btn sm sub" data-act="logout">ログアウト</button></div>'
+      : net.mode === 'viewer' ? '<div class="actions"><button class="btn sm" data-act="login">管理者ログイン</button></div><div class="note">記録の入力・修正は管理者のみ可能です。</div>'
+      : '<div class="note">サーバーに接続していないため、この端末のみで保存されます。</div>'}
+  </div>
+
+  <div class="card edit-only">
     <h2>メンバー</h2>
     ${state.members.map(m => `<div class="mrow"><span>${esc(m)}</span><button class="btn sm danger" data-delmember="${esc(m)}">削除</button></div>`).join('')}
     <div class="row2" style="margin-top:10px"><div><input type="text" id="newMember" placeholder="新しいメンバー名"></div><button class="btn sm" data-act="addMember">追加</button></div>
   </div>
 
-  <div class="card">
+  <div class="card edit-only">
     <h2>入賞ポイント（順位ポイント）</h2>
     <div class="rp">${state.rankPoints.map((p, i) => `<div><label>${i + 1}位</label><input type="number" inputmode="numeric" data-rp="${i}" value="${p}"></div>`).join('')}</div>
     <div class="note">${state.rankPoints.length + 1}位以下は0ポイント。変更すると全ての月の集計に反映されます。※2027年度から6位以下は0ポイントです。</div>
+  </div>
+
+  <div class="card view-only-rp">
+    <h2>入賞ポイント <small>順位ごと</small></h2>
+    <div class="note" style="margin:0">${state.rankPoints.map((p, i) => `${i + 1}位=${p}`).join(' / ')} / ${state.rankPoints.length + 1}位以下=0</div>
   </div>
 
   <div class="card">
@@ -445,7 +564,7 @@ function viewSettings() {
     <div class="note">クロは50cm以上、チヌは55cm以上、真鯛は80cm以上で、1cmごとに+1ポイント（小数点以下は切り捨て）。ポイント表を変更する場合は、ファイル冒頭の SPECIES を編集します。</div>
   </div>
 
-  <div class="card">
+  <div class="card edit-only">
     <h2>データ</h2>
     <div class="actions">
       <button class="btn sm" data-act="export">バックアップを保存</button>
@@ -460,6 +579,7 @@ function viewSettings() {
 
 // ===== 操作 =====
 function addCatch() {
+  if (!canEdit()) return;
   const len = parseFloat(ui.length);
   if (!ui.member) return toast('名前を選んでください');
   if (!(len > 0)) return toast('長さを入力してください');
@@ -504,6 +624,9 @@ document.addEventListener('click', e => {
   const t = e.target.closest('[data-tab],[data-month],[data-part],[data-species],[data-act],[data-del],[data-delmember]');
   if (!t) return;
   const d = t.dataset;
+  if (!canEdit() && (d.part || d.del || d.delmember || ['addCatch', 'addMember', 'import', 'newSeason', 'resetSeason'].includes(d.act))) return;
+  if (d.act === 'login') return void login();
+  if (d.act === 'logout') return logout();
   if (d.tab) { ui.tab = d.tab; render(); window.scrollTo(0, 0); }
   else if (d.month) { ui.month = d.month; render(); }
   else if (d.part) togglePart(d.part);
@@ -546,6 +669,7 @@ document.addEventListener('click', e => {
 
 document.addEventListener('change', e => {
   const t = e.target;
+  if (!canEdit() && (t.dataset.rp !== undefined || t.id === 'file')) return;
   if (t.dataset.change === 'season') { ui.season = Number(t.value); ensureSeason(ui.season); ui.month = monthKeys(ui.season).includes(ui.month) ? ui.month : monthKeys(ui.season)[0]; render(); }
   else if (t.dataset.change === 'member') ui.member = t.value;
   else if (t.dataset.rp !== undefined) {
@@ -584,7 +708,7 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Enter' && (e.target.id === 'length' || e.target.id === 'otherName')) { e.preventDefault(); addCatch(); }
 });
 
-render();
+init();
 </script>
 </body>
 </html>
